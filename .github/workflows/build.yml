@@ -1,0 +1,163 @@
+name: Build kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: Toolchain
+        type: choice
+        default: proton
+        options:
+          - proton
+          - apt-clang-14
+          - custom
+      custom_url:
+        description: "custom only: git URL of a clang repo (bin/clang at its root)"
+        required: false
+        default: ""
+      custom_branch:
+        description: "custom only: branch (optional)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            zip git python3 device-tree-compiler ccache lld \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      # ---- Toolchain selection ----
+      - name: Restore toolchain cache
+        id: tc-cache
+        if: inputs.toolchain != 'apt-clang-14'
+        uses: actions/cache@v4
+        with:
+          path: ~/clang
+          key: tc-${{ inputs.toolchain }}-${{ inputs.custom_url }}-${{ inputs.custom_branch }}
+
+      - name: Download toolchain
+        if: inputs.toolchain != 'apt-clang-14' && steps.tc-cache.outputs.cache-hit != 'true'
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+          CUSTOM_URL: ${{ inputs.custom_url }}
+          CUSTOM_BRANCH: ${{ inputs.custom_branch }}
+        run: |
+          if [ "$TOOLCHAIN" = "proton" ]; then
+            URL=https://github.com/kdrag0n/proton-clang.git
+            BRANCH=""
+          else
+            URL="$CUSTOM_URL"
+            BRANCH="$CUSTOM_BRANCH"
+          fi
+          [ -n "$URL" ] || { echo "::error::custom toolchain needs custom_url"; exit 1; }
+          git clone --depth=1 ${BRANCH:+-b "$BRANCH"} "$URL" "$HOME/clang"
+
+      - name: Install apt clang
+        if: inputs.toolchain == 'apt-clang-14'
+        run: sudo apt-get install -y clang-14 lld-14 llvm-14
+
+      - name: Export toolchain variables
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          if [ "$TOOLCHAIN" = "apt-clang-14" ]; then
+            S=-14
+          else
+            S=""
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          fi
+          {
+            echo "TC_CC=clang$S"
+            echo "TC_LD=ld.lld$S"
+            echo "TC_AR=llvm-ar$S"
+            echo "TC_NM=llvm-nm$S"
+            echo "TC_OBJCOPY=llvm-objcopy$S"
+            echo "TC_OBJDUMP=llvm-objdump$S"
+            echo "TC_STRIP=llvm-strip$S"
+          } >> "$GITHUB_ENV"
+
+      # ---- ccache ----
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ inputs.toolchain }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ inputs.toolchain }}-
+
+      # ---- Build ----
+      - name: Build
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          ccache -z
+          ARGS=(O=out
+            CC="ccache $TC_CC" LD=$TC_LD AR=$TC_AR NM=$TC_NM
+            OBJCOPY=$TC_OBJCOPY OBJDUMP=$TC_OBJDUMP STRIP=$TC_STRIP
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-)
+          make "${ARGS[@]}" vendor/trinket-perf_defconfig
+          make "${ARGS[@]}" vendor/xiaomi-trinket.config
+          make "${ARGS[@]}" vendor/ginkgo.config
+          make "${ARGS[@]}" olddefconfig
+          make -j"$(nproc)" "${ARGS[@]}"
+          ccache -s
+
+      - name: List outputs
+        if: always()
+        run: |
+          ls -la out/arch/arm64/boot/ || true
+          ls -la out/arch/arm64/boot/dts/qcom/ 2>/dev/null | grep -i "trinket\|dtb" || true
+
+      # ---- AnyKernel3 packaging ----
+      - name: Package with AnyKernel3
+        run: |
+          BOOT=out/arch/arm64/boot
+          if [ ! -f "$BOOT/Image.gz-dtb" ]; then
+            echo "::error::No Image.gz-dtb was produced, so I can't package safely. Check the List outputs step."
+            exit 1
+          fi
+          KREL=$(cat out/include/config/kernel.release)
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          cp "$BOOT/Image.gz-dtb" ak3/
+          sed -i \
+            -e "s/^kernel.string=.*/kernel.string=ginkgo GPU OC $KREL/" \
+            -e "s/^do.devicecheck=.*/do.devicecheck=1/" \
+            -e "s/^device.name1=.*/device.name1=ginkgo/" \
+            -e "s/^device.name2=.*/device.name2=willow/" \
+            -e "s/^device.name3=.*/device.name3=/" \
+            -e "s/^device.name4=.*/device.name4=/" \
+            -e "s/^device.name5=.*/device.name5=/" \
+            -e "s/^block=.*/block=auto;/" \
+            -e "s/^is_slot_device=.*/is_slot_device=0;/" \
+            ak3/anykernel.sh
+          echo "---- patched anykernel.sh header ----"
+          sed -n 1,40p ak3/anykernel.sh
+          cd ak3
+          zip -r9 "../ginkgo-oc-$(date +%Y%m%d-%H%M).zip" . -x '.git*' README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flashable-zip
+          path: ginkgo-oc-*.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-outputs
+          path: |
+            out/.config
+            out/arch/arm64/boot/Image*
+            out/arch/arm64/boot/dtbo.img
