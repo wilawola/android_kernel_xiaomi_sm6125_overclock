@@ -1,0 +1,290 @@
+name: Build kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: Toolchain
+        type: choice
+        default: proton
+        options:
+          - proton
+          - apt-clang-14
+          - custom
+      custom_url:
+        description: "custom only: git URL of a clang repo (bin/clang at its root)"
+        required: false
+        default: ""
+      custom_branch:
+        description: "custom only: branch (optional)"
+        required: false
+        default: ""
+      overlay_fix:
+        description: "Fix for the ginkgo overlay syntax error"
+        type: choice
+        default: empty-root
+        options:
+          - empty-root
+          - system-dtc
+          - none
+      skip_overlay:
+        description: "Disable the device-tree overlay build (BUILD_ARM64_DT_OVERLAY)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            zip git python3 device-tree-compiler ccache lld \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      # ---- Toolchain selection ----
+      - name: Restore toolchain cache
+        id: tc-cache
+        if: inputs.toolchain != 'apt-clang-14'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/clang
+          key: tc-${{ inputs.toolchain }}-${{ inputs.custom_url }}-${{ inputs.custom_branch }}
+
+      - name: Download toolchain
+        id: tc-dl
+        if: inputs.toolchain != 'apt-clang-14' && steps.tc-cache.outputs.cache-hit != 'true'
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+          CUSTOM_URL: ${{ inputs.custom_url }}
+          CUSTOM_BRANCH: ${{ inputs.custom_branch }}
+        run: |
+          if [ "$TOOLCHAIN" = "proton" ]; then
+            URL=https://github.com/kdrag0n/proton-clang.git
+            BRANCH=""
+          else
+            URL="$CUSTOM_URL"
+            BRANCH="$CUSTOM_BRANCH"
+          fi
+          [ -n "$URL" ] || { echo "::error::custom toolchain needs custom_url"; exit 1; }
+          git clone --depth=1 ${BRANCH:+-b "$BRANCH"} "$URL" "$HOME/clang"
+
+      - name: Save toolchain cache
+        if: steps.tc-dl.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/clang
+          key: tc-${{ inputs.toolchain }}-${{ inputs.custom_url }}-${{ inputs.custom_branch }}
+
+      - name: Install apt clang
+        if: inputs.toolchain == 'apt-clang-14'
+        run: sudo apt-get install -y clang-14 lld-14 llvm-14
+
+      - name: Export toolchain variables
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          if [ "$TOOLCHAIN" = "apt-clang-14" ]; then
+            S=-14
+          else
+            S=""
+            echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          fi
+          {
+            echo "TC_CC=clang$S"
+            echo "TC_LD=ld.lld$S"
+            echo "TC_AR=llvm-ar$S"
+            echo "TC_NM=llvm-nm$S"
+            echo "TC_OBJCOPY=llvm-objcopy$S"
+            echo "TC_OBJDUMP=llvm-objdump$S"
+            echo "TC_STRIP=llvm-strip$S"
+          } >> "$GITHUB_ENV"
+
+      # ---- ccache ----
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-${{ inputs.toolchain }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.toolchain }}-
+
+      # ---- Overlay syntax fix (CI checkout only, repo is not modified) ----
+      - name: Apply overlay fix
+        env:
+          OVERLAY_FIX: ${{ inputs.overlay_fix }}
+        run: |
+          if [ "$OVERLAY_FIX" = "empty-root" ]; then
+            F=arch/arm64/boot/dts/xiaomi/ginkgo-trinket-overlay.dts
+            grep -q '^/plugin/;' "$F" || { echo "::error::no /plugin/; line found in $F"; exit 1; }
+            sed -i 's|^/plugin/;|/plugin/;\n/ {};|' "$F"
+            echo "---- patched header of $F ----"
+            sed -n 10,24p "$F"
+          fi
+
+      # ---- Build ----
+      - name: Build
+        env:
+          SKIP_OVERLAY: ${{ inputs.skip_overlay }}
+          OVERLAY_FIX: ${{ inputs.overlay_fix }}
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          ccache -z
+          ARGS=(O=out
+            CC="ccache $TC_CC" LD=$TC_LD AR=$TC_AR NM=$TC_NM
+            OBJCOPY=$TC_OBJCOPY OBJDUMP=$TC_OBJDUMP STRIP=$TC_STRIP
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-)
+          if [ "$OVERLAY_FIX" = "system-dtc" ]; then
+            dtc --version
+            ARGS+=(DTC="$(command -v dtc)" DTC_EXT="$(command -v dtc)")
+          fi
+          make "${ARGS[@]}" vendor/trinket-perf_defconfig
+          make "${ARGS[@]}" vendor/xiaomi-trinket.config
+          make "${ARGS[@]}" vendor/ginkgo.config
+          if [ "$SKIP_OVERLAY" = "true" ]; then
+            echo "---- disabling BUILD_ARM64_DT_OVERLAY ----"
+            scripts/config --file out/.config --disable BUILD_ARM64_DT_OVERLAY
+          fi
+          make "${ARGS[@]}" olddefconfig
+          grep -n "BUILD_ARM64_DT_OVERLAY" out/.config || true
+          set +e
+
+          echo "---- step 1: device trees only ----"
+          make -j"$(nproc)" "${ARGS[@]}" dtbs 2>&1 | tee dtbs.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "---- device tree build failed ----"
+            grep -n -B3 -A3 "Error\|ERROR\|FATAL" dtbs.log
+            echo "---- looking for the preprocessed overlay ----"
+            TMP=$(find out -name '.ginkgo-trinket-overlay.dtbo.dts.tmp' | head -1)
+            echo "using: $TMP"
+            if [ -n "$TMP" ]; then
+              N=$(grep -n 'trinket-thermal-overlay.dtsi' "$TMP" | head -1 | cut -d: -f1)
+              echo "first mention of the thermal overlay is on line: $N"
+              if [ -n "$N" ]; then
+                START=$((N>40 ? N-40 : 1))
+                sed -n "${START},$((N+6))p" "$TMP"
+              fi
+            fi
+            exit $rc
+          fi
+
+          echo "---- GPU frequencies in the compiled base dtb ----"
+          dtc -I dtb -O dts out/arch/arm64/boot/dts/xiaomi/qcom-base/trinket.dtb 2>/dev/null | grep "qcom,gpu-freq"
+          echo "(0x3b9aca00 = 1000 MHz, 0x389fd980 = 950 MHz)"
+
+          echo "---- step 2: full kernel build ----"
+          make -j"$(nproc)" "${ARGS[@]}" 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "---- error context (25 lines before first 'Error 1') ----"
+            grep -n -B25 -m1 "Error 1" build.log
+            echo "---- all error-like lines ----"
+            grep -n -m 40 "error:\|Error:\|ERROR\|FATAL\|syntax error\|undefined reference\|No rule to make" build.log
+          else
+            echo "---- appended-dtb config ----"
+            grep -n "APPENDED_DTB" out/.config || true
+            if [ ! -f out/arch/arm64/boot/Image.gz-dtb ]; then
+              echo "---- Image.gz-dtb missing, trying the explicit target ----"
+              make -j"$(nproc)" "${ARGS[@]}" Image.gz-dtb 2>&1 | tee imagedtb.log
+              echo "explicit target exit code: ${PIPESTATUS[0]}"
+            fi
+          fi
+          ccache -s
+          exit $rc
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-${{ inputs.toolchain }}-${{ github.run_id }}
+
+      - name: List outputs
+        if: always()
+        run: |
+          ls -la out/arch/arm64/boot/ || true
+          echo "---- all dtb/dtbo files ----"
+          find out/arch/arm64/boot/dts \( -name '*.dtb' -o -name '*.dtbo' \) -exec ls -la {} \; | head -40
+
+      # ---- AnyKernel3 packaging ----
+      - name: Package with AnyKernel3
+        run: |
+          BOOT=out/arch/arm64/boot
+          if [ ! -f "$BOOT/Image.gz-dtb" ]; then
+            echo "::error::No Image.gz-dtb was produced, so I can't package safely. Check the List outputs step."
+            exit 1
+          fi
+          KREL=$(cat out/include/config/kernel.release)
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          cp "$BOOT/Image.gz-dtb" ak3/
+          AK=ak3/anykernel.sh
+          BLK=/dev/block/bootdevice/by-name/boot
+
+          # Newer AnyKernel3 uses upper-case BLOCK / IS_SLOT_DEVICE, older uses lower-case
+          if grep -q '^BLOCK=' "$AK"; then
+            B=BLOCK; SL=IS_SLOT_DEVICE
+          else
+            B=block; SL=is_slot_device
+          fi
+          echo "template variable style: $B"
+
+          sed -i \
+            -e "s/^kernel.string=.*/kernel.string=ginkgo GPU OC $KREL/" \
+            -e "s/^do.devicecheck=.*/do.devicecheck=1/" \
+            -e "s/^device.name1=.*/device.name1=ginkgo/" \
+            -e "s/^device.name2=.*/device.name2=willow/" \
+            -e "s/^device.name3=.*/device.name3=/" \
+            -e "s/^device.name4=.*/device.name4=/" \
+            -e "s/^device.name5=.*/device.name5=/" \
+            -e "s|^$B=.*|$B=$BLK;|" \
+            -e "s|^$SL=.*|$SL=0;|" \
+            "$AK"
+
+          # Remove the template's example ramdisk edits (Galaxy Nexus "tuna" files).
+          # Only dump_boot and write_boot stay, so the zip swaps the kernel and keeps
+          # the existing ramdisk (and AnyKernel3's Magisk handling inside those calls).
+          sed -i '/^dump_boot;/,/^write_boot;/{/^dump_boot;/!{/^write_boot;/!d}}' "$AK"
+
+          echo "---- patched anykernel.sh ----"
+          cat "$AK"
+
+          # Sanity checks: refuse to build a zip with a wrong or incomplete script
+          grep -q "^$B=$BLK;" "$AK" || { echo "::error::boot partition line was not patched"; exit 1; }
+          grep -q '^dump_boot;' "$AK" || { echo "::error::dump_boot line missing"; exit 1; }
+          grep -q '^write_boot;' "$AK" || { echo "::error::write_boot line missing"; exit 1; }
+          if grep -q "omap\|tuna" "$AK"; then
+            echo "::error::template placeholder text is still in anykernel.sh"
+            exit 1
+          fi
+
+          cd ak3
+          zip -r9 "../ginkgo-oc-$(date +%Y%m%d-%H%M).zip" . -x '.git*' README.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flashable-zip
+          path: ginkgo-oc-*.zip
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: raw-outputs
+          path: |
+            dtbs.log
+            build.log
+            imagedtb.log
+            out/.config
+            out/arch/arm64/boot/Image*
+            out/arch/arm64/boot/dts/xiaomi/qcom-base/trinket.dtb
+            out/arch/arm64/boot/dtbo.img
