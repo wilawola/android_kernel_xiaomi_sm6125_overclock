@@ -27,6 +27,7 @@
 #include <linux/of_platform.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/uaccess.h>
 
 #include "clk.h"
 
@@ -3265,6 +3266,35 @@ static const struct file_operations rate_max_fops = {
 	.release	= seq_release,
 };
 
+static ssize_t clk_rate_max_set_write(struct file *file,
+const char __user *ubuf, size_t len, loff_t *ppos)
+{
+struct clk_core *core = file->private_data;
+char buf[48];
+unsigned int level;
+unsigned long rate;
+
+if (len >= sizeof(buf))
+return -EINVAL;
+if (copy_from_user(buf, ubuf, len))
+return -EFAULT;
+buf[len] = '\0';
+if (sscanf(buf, "%u %lu", &level, &rate) != 2)
+return -EINVAL;
+if (level >= core->num_rate_max)
+return -EINVAL;
+
+clk_prepare_lock();
+core->rate_max[level] = rate;
+clk_prepare_unlock();
+return len;
+}
+
+static const struct file_operations clk_rate_max_set_fops = {
+.open= simple_open,
+.write= clk_rate_max_set_write,
+};
+
 static int clk_duty_cycle_show(struct seq_file *s, void *data)
 {
 	struct clk_core *core = s->private;
@@ -3317,6 +3347,10 @@ static int clk_debug_create_one(struct clk_core *core, struct dentry *pdentry)
 	if (core->vdd_class && !debugfs_create_file("clk_rate_max",
 				0444, core->dentry, core, &rate_max_fops))
 		goto err_out;
+
+if (core->vdd_class && !debugfs_create_file("clk_rate_max_set",
+0200, core->dentry, core, &clk_rate_max_set_fops))
+goto err_out;
 
 	d = debugfs_create_u32("clk_accuracy", 0444, core->dentry,
 			(u32 *)&core->accuracy);
